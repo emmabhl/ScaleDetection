@@ -27,11 +27,20 @@ import numpy as np
 
 from paddleocr import PaddleOCR
 
-# ROI size cap: capping the crop fed to OCR at 480×96 px keeps inputs small
-# enough for reliable recognition of short scale-bar labels ("1 mm", "200 µm").
-# This also avoids MKL kernel selection issues on large ROIs from high-res images.
-_OCR_MAX_WIDTH = 480
-_OCR_MAX_HEIGHT = 96
+# ROI size cap: capping the crop fed to OCR keeps inputs small enough for reliable
+# recognition of short scale-bar labels ("1 mm", "200 µm") and avoids MKL kernel
+# selection issues on large ROIs from high-res images. Height ceiling is 176 (not
+# 96) so the target-height upscale below — which enlarges thin glyphs like a lone
+# "1" enough for PaddleOCR's text detector — is not immediately undone by the cap.
+_OCR_MAX_WIDTH = 640
+_OCR_MAX_HEIGHT = 176
+
+# Short label crops are upscaled to this height before OCR. A lone "1" next to the
+# bar is a single thin stroke that PaddleOCR drops at the native ~30–60 px label
+# height (the detector misses it, or the recognizer returns "" for a distinctively
+# serifed "1"); enlarging the glyph to this height recovers it. Equal to
+# _OCR_MAX_HEIGHT so the cap never shrinks it back.
+_OCR_TARGET_HEIGHT = 176
 
 MODEL = PaddleOCR(
     ocr_version="PP-OCRv5",
@@ -160,10 +169,14 @@ class OCRProcessor:
 
             # Pad generously on the left so a leading digit ("2 mm", "1 mm") that
             # sits outside the detected label bbox is still included in the OCR crop.
-            # Right and vertical padding remain modest to avoid pulling in the scale
-            # bar stroke, which previously lowered unit-token confidence.
+            # A lone thin "1" often sits entirely outside the YOLO label box (which
+            # locks onto the bold "mm"), so use 2× the label width on the left —
+            # 1× frequently clipped the "1", leaving OCR to read only "mm" and the
+            # value regex to fail (no digit → declared_scale_length=None → bar
+            # rejected). Right and vertical padding stay modest to avoid pulling in
+            # the scale-bar stroke, which lowers unit-token confidence.
             label_w = x_max - x_min
-            x_pad_left = label_w
+            x_pad_left = 2 * label_w
             x_pad_right = label_w // 2
             y_pad = (y_max - y_min) // 2
             roi = image[
@@ -175,41 +188,65 @@ class OCRProcessor:
 
             roi = self.preprocess_image(roi)
 
-            # OCR prediction
-            output = self.model.predict(roi)[0]
-
-            if plot_path is not None:
-                visualize_output(output, plot_path + "_ocr.png")
-
-            # Parse text to get value and unit
-            _DIGIT_MISREADS = {"l": "1", "I": "1", "i": "1", "|": "1", ")": "2", "?": "2"}
-            text = [
-                _DIGIT_MISREADS.get(t, t)
-                for t, score in zip(output["rec_texts"], output["rec_scores"])
-                if score >= self.conf_thr and t not in {"0", "O"}
-            ]
-            text = " ".join(text).strip()
-            value, unit = TextParser.parse_text(text)
-
-            if (
-                value is None
-                or unit is None
-                or not TextParser.is_plausible_value(value, unit)
-            ):
-                return LabelDetection(text=text, confidence=0.0, bbox=bbox)
-
-            passing_scores = [s for s in output["rec_scores"] if s >= self.conf_thr]
-            return LabelDetection(
-                text=text,
-                confidence=float(np.min(passing_scores)) if passing_scores else 0.0,
-                bbox=bbox,
-                parsed_value=value,
-                normalized_unit=unit,
-            )
+            # Two OCR passes: the plain contrast-enhanced crop first, then an Otsu-
+            # binarised version. Binarisation rescues a serifed "1" that the plain
+            # pass reads as "" (empty) — but it degrades some other crops, so it is
+            # only a fallback. Keep the first pass that yields a valid value+unit.
+            detection = self._ocr_and_parse(roi, bbox, plot_path)
+            if detection.parsed_value is None:
+                detection = self._ocr_and_parse(
+                    self._binarize(roi), bbox, plot_path=None, _fallback_text=detection.text
+                )
+            return detection
 
         except Exception as e:
             log.error("OCR processing failed: %s", e)
             return LabelDetection(text="", confidence=0.0, bbox=None)
+
+    def _ocr_and_parse(
+        self,
+        roi: np.ndarray,
+        bbox: np.ndarray,
+        plot_path: Optional[str],
+        _fallback_text: str = "",
+    ) -> LabelDetection:
+        """Run OCR on one preprocessed crop and parse a value+unit from the tokens.
+
+        Returns a LabelDetection; ``parsed_value``/``normalized_unit`` are None when
+        no plausible value+unit was found (the caller uses that to trigger a
+        binarised retry). ``_fallback_text`` preserves the previous pass's raw text
+        for the caller's diagnostics when this pass also fails.
+        """
+        output = self.model.predict(roi)[0]
+
+        if plot_path is not None:
+            visualize_output(output, plot_path + "_ocr.png")
+
+        # Parse text to get value and unit
+        _DIGIT_MISREADS = {"l": "1", "I": "1", "i": "1", "|": "1", ")": "2", "?": "2"}
+        text = [
+            _DIGIT_MISREADS.get(t, t)
+            for t, score in zip(output["rec_texts"], output["rec_scores"])
+            if score >= self.conf_thr and t not in {"0", "O"}
+        ]
+        text = " ".join(text).strip()
+        value, unit = TextParser.parse_text(text)
+
+        if (
+            value is None
+            or unit is None
+            or not TextParser.is_plausible_value(value, unit)
+        ):
+            return LabelDetection(text=text or _fallback_text, confidence=0.0, bbox=bbox)
+
+        passing_scores = [s for s in output["rec_scores"] if s >= self.conf_thr]
+        return LabelDetection(
+            text=text,
+            confidence=float(np.min(passing_scores)) if passing_scores else 0.0,
+            bbox=bbox,
+            parsed_value=value,
+            normalized_unit=unit,
+        )
 
     def preprocess_image(self, image: np.ndarray) -> np.ndarray:
         """Pre-process an image to improve OCR performance.
@@ -222,11 +259,16 @@ class OCRProcessor:
         """
         img = image.copy()
 
-        # Scale up if too small (PaddleOCR text detector needs ≥32 px height)
-        if img.shape[0] < 32:
-            scale_factor = 32 / img.shape[0]
-            new_width = int(img.shape[1] * scale_factor)
-            img = cv2.resize(img, (new_width, 32), interpolation=cv2.INTER_CUBIC)
+        # Scale up short label crops to a working height. PaddleOCR's text detector
+        # needs ≥32 px, but a lone thin "1" beside the bar is only detected once the
+        # glyph is enlarged to _OCR_TARGET_HEIGHT — otherwise OCR returns just "mm"
+        # and the value parse fails. Upscale to that height whenever shorter.
+        if img.shape[0] < _OCR_TARGET_HEIGHT:
+            scale_factor = _OCR_TARGET_HEIGHT / img.shape[0]
+            new_width = max(1, int(img.shape[1] * scale_factor))
+            img = cv2.resize(
+                img, (new_width, _OCR_TARGET_HEIGHT), interpolation=cv2.INTER_CUBIC
+            )
 
         # Cap width to _OCR_MAX_WIDTH.
         # PaddlePaddle 3.3.x + PP-OCRv5 (PIR models) + MKL-DNN: the new
@@ -251,6 +293,20 @@ class OCRProcessor:
         img = np.clip((img - p1) * (255.0 / (p99 - p1)), 0, 255).astype(np.uint8)
 
         return img
+
+    @staticmethod
+    def _binarize(image: np.ndarray) -> np.ndarray:
+        """Otsu-binarise a preprocessed crop (dark text on a near-white plate).
+
+        Used only as a second OCR pass: it sharpens thin strokes so a serifed "1"
+        that the recognizer returns as "" on grayscale reads as "1" — but it also
+        harms some other crops, so it is never the sole pass (see
+        `extract_text_labels`, which keeps whichever pass yields a valid parse).
+        """
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+        if gray.min() < gray.max():
+            _, gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
 
 
 def visualize_output(res: Dict[str, Any], plot_path: str) -> None:
